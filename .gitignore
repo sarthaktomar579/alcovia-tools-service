@@ -2,3 +2,4 @@ node_modules/
 actions_log.jsonl
 .DS_Store
 *.log
+config.bat

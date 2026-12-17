@@ -22,12 +22,31 @@ const STOPWORDS = new Set([
   'who', 'why', 'will', 'with', 'you', 'your',
 ]);
 
+// Normalize British/American spelling variants present in programme FAQs.
+const TOKEN_ALIASES = {
+  programme: 'program',
+  programmes: 'program',
+  instalment: 'installment',
+  instalments: 'installment',
+  cancelled: 'cancel',
+  canceled: 'cancel',
+  cancelling: 'cancel',
+  canceling: 'cancel',
+};
+
 function assertAllowedKeys(args, allowedKeys) {
   for (const key of Object.keys(args)) {
     if (!allowedKeys.includes(key)) {
       throw new ToolError('invalid_request', `Unexpected argument '${key}'.`);
     }
   }
+}
+
+function requireNonEmptyString(value, fieldName) {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new ToolError('invalid_request', `${fieldName} must be a non-empty string.`);
+  }
+  return value.trim();
 }
 
 function serializeSession(session) {
@@ -43,21 +62,16 @@ function serializeSession(session) {
   };
 }
 
-function stemWord(w) {
-  let s = w;
-  if (s.length > 5 && s.endsWith('ing')) {
-    s = s.slice(0, -3);
-  } else if (s.length > 4 && s.endsWith('ed')) {
-    s = s.slice(0, -2);
-  } else if (s.length > 4 && s.endsWith('es')) {
-    s = s.slice(0, -2);
-  } else if (s.length > 3 && s.endsWith('s') && !s.endsWith('ss')) {
-    s = s.slice(0, -1);
-  }
-  if (s.length > 4 && s.endsWith('e')) {
-    s = s.slice(0, -1);
-  }
-  return s;
+function stemWord(word) {
+  const aliased = TOKEN_ALIASES[word] || word;
+  let s = aliased;
+  if (s.length > 5 && s.endsWith('ing')) s = s.slice(0, -3);
+  else if (s.length > 4 && s.endsWith('ed')) s = s.slice(0, -2);
+  else if (s.length > 4 && s.endsWith('es')) s = s.slice(0, -2);
+  else if (s.length > 3 && s.endsWith('s') && !s.endsWith('ss')) s = s.slice(0, -1);
+
+  if (s.length > 4 && s.endsWith('e')) s = s.slice(0, -1);
+  return TOKEN_ALIASES[s] || s;
 }
 
 function tokenize(text) {
@@ -75,11 +89,10 @@ function listStudents(store, caller, args) {
   assertAllowedKeys(args, ['name']);
 
   let nameFilter = null;
-  if (args.name !== undefined) {
-    if (typeof args.name !== 'string' || !args.name.trim()) {
-      throw new ToolError('invalid_request', 'name must be a non-empty string when provided.');
-    }
-    nameFilter = args.name.trim().replace(/\s+/g, ' ').toLowerCase();
+  if (args.name !== undefined && args.name !== null) {
+    nameFilter = requireNonEmptyString(args.name, 'name')
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
   }
 
   const students = store.students
@@ -116,7 +129,7 @@ function listSessions(store, caller, args) {
   const student = authorizeStudent(store, caller, args.student_id);
 
   let statusFilter = null;
-  if (args.status !== undefined) {
+  if (args.status !== undefined && args.status !== null) {
     if (args.status !== 'upcoming' && args.status !== 'past') {
       throw new ToolError(
         'invalid_request',
@@ -149,13 +162,13 @@ function getProgress(store, caller, args) {
 
   let fromDate = null;
   let toDate = null;
-  if (args.from !== undefined) {
+  if (args.from !== undefined && args.from !== null) {
     fromDate = validateIsoDateOnly(args.from);
     if (!fromDate) {
       throw new ToolError('invalid_request', "from must be a valid date in 'YYYY-MM-DD' format.");
     }
   }
-  if (args.to !== undefined) {
+  if (args.to !== undefined && args.to !== null) {
     toDate = validateIsoDateOnly(args.to);
     if (!toDate) {
       throw new ToolError('invalid_request', "to must be a valid date in 'YYYY-MM-DD' format.");
@@ -181,20 +194,14 @@ function getProgress(store, caller, args) {
 
 function searchFaqs(store, caller, args) {
   assertAllowedKeys(args, ['query']);
-  if (typeof args.query !== 'string' || !args.query.trim()) {
-    throw new ToolError('invalid_request', 'query must be a non-empty string.');
-  }
-
-  const rawQuery = args.query.trim().toLowerCase();
+  const rawQuery = requireNonEmptyString(args.query, 'query').toLowerCase();
   const queryTokens = [...new Set(tokenize(rawQuery))];
 
-  // Enforce audience visibility: teens and parents never see internal FAQs.
   const visibleFaqs = store.faqs.filter(
     (faq) => caller.role === 'coach' || faq.audience !== 'internal'
   );
 
-  // Deduplicate identical FAQ questions by keeping only the most recently updated entry,
-  // preventing superseded policies (e.g. F002 vs F017, F003 vs F018) from conflicting.
+  // Keep only the latest updated_at when multiple FAQs share the exact same question.
   const latestByQuestion = new Map();
   for (const faq of visibleFaqs) {
     const key = faq.question.trim().toLowerCase();
@@ -359,18 +366,10 @@ function rescheduleSession(store, caller, args) {
 function escalateToCoach(store, caller, args) {
   assertAllowedKeys(args, ['student_id', 'reason', 'summary']);
   const student = authorizeStudent(store, caller, args.student_id);
-
-  if (typeof args.reason !== 'string' || !args.reason.trim()) {
-    throw new ToolError('invalid_request', 'reason must be a non-empty string.');
-  }
-  if (typeof args.summary !== 'string' || !args.summary.trim()) {
-    throw new ToolError('invalid_request', 'summary must be a non-empty string.');
-  }
+  const reason = requireNonEmptyString(args.reason, 'reason');
+  const summary = requireNonEmptyString(args.summary, 'summary');
 
   const taskId = store.nextTaskId();
-  const reason = args.reason.trim();
-  const summary = args.summary.trim();
-
   store.appendActionLog({
     tool: 'escalate_to_coach',
     timestamp: store.meta.now,
@@ -396,14 +395,9 @@ function escalateToCoach(store, caller, args) {
 function logFeedback(store, caller, args) {
   assertAllowedKeys(args, ['student_id', 'text']);
   const student = authorizeStudent(store, caller, args.student_id);
-
-  if (typeof args.text !== 'string' || !args.text.trim()) {
-    throw new ToolError('invalid_request', 'text must be a non-empty string.');
-  }
+  const text = requireNonEmptyString(args.text, 'text');
 
   const feedbackId = store.nextFeedbackId();
-  const text = args.text.trim();
-
   store.appendActionLog({
     tool: 'log_feedback',
     timestamp: store.meta.now,

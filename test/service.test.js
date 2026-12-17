@@ -329,6 +329,17 @@ describe('Messy dataset edge cases', () => {
     });
     assert.equal(coachInternal.json.data.results[0].faq_id, 'F020');
 
+    const coachSla = await callTool('search_faqs', 'C01', 'coach', {
+      query: 'escalation SLA',
+    });
+    assert.equal(coachSla.json.data.results[0].faq_id, 'F021');
+
+    // US spelling "installments" matches UK "instalments" in F014
+    const payments = await callTool('search_faqs', 'P001', 'parent', {
+      query: 'quarterly installments',
+    });
+    assert.equal(payments.json.data.results[0].faq_id, 'F014');
+
     // F017 (2026-09-01) supersedes F002 (2025-08-10)
     const rescheduleFaq = await callTool('search_faqs', 'ST001', 'teen', {
       query: 'how do I reschedule a session',
@@ -380,12 +391,40 @@ describe('Action tools, business rules, and reset', () => {
     });
     assert.equal(cancelled.json.error.code, 'invalid_request');
 
-    // Winter break (2026-12-30 to 2027-01-03)
-    const winterBreak = await callTool('reschedule_session', 'P014', 'parent', {
-      session_id: 'S005',
-      new_datetime: '2026-12-31T17:00:00+05:30',
+    // Winter break boundaries (2026-12-30 to 2027-01-03 inclusive)
+    for (const badBreakDt of ['2026-12-30T17:00:00+05:30', '2027-01-03T17:00:00+05:30']) {
+      const winterBreak = await callTool('reschedule_session', 'P014', 'parent', {
+        session_id: 'S005',
+        new_datetime: badBreakDt,
+      });
+      assert.equal(winterBreak.json.error.code, 'invalid_request');
+    }
+
+    // Moving S068 (currently on 2027-01-03 in raw data) OUT of winter break succeeds
+    const moveOutOfBreak = await callTool('reschedule_session', 'ST015', 'teen', {
+      session_id: 'S068',
+      new_datetime: '2027-01-04T18:30:00+05:30',
     });
-    assert.equal(winterBreak.json.error.code, 'invalid_request');
+    assert.equal(moveOutOfBreak.json.ok, true);
+
+    // Completed session for paused student ST013 is refused
+    const paused = await callTool('reschedule_session', 'P013', 'parent', {
+      session_id: 'S063',
+      new_datetime: '2026-12-28T17:00:00+05:30',
+    });
+    assert.equal(paused.json.error.code, 'invalid_request');
+
+    // Unexpected extra args and null optional args handling
+    const extraArg = await callTool('list_students', 'P001', 'parent', {
+      student_id: 'ST001',
+    });
+    assert.equal(extraArg.json.error.code, 'invalid_request');
+
+    const nullOptional = await callTool('list_sessions', 'ST001', 'teen', {
+      student_id: 'ST001',
+      status: null,
+    });
+    assert.equal(nullOptional.json.ok, true);
 
     // Missing timezone
     const naiveDt = await callTool('reschedule_session', 'P014', 'parent', {
@@ -437,9 +476,10 @@ describe('Action tools, business rules, and reset', () => {
   });
 
   it('persists actions to actions_log.jsonl, reflects reschedule in list_sessions, and resets cleanly', async () => {
+    // Moving S005 earlier than S067 (2026-12-26) updates chronological sort order
     const resched = await callTool('reschedule_session', 'P014', 'parent', {
       session_id: 'S005',
-      new_datetime: '2026-12-28T17:30:00+05:30',
+      new_datetime: '2026-12-25T17:30:00+05:30',
     });
     assert.equal(resched.json.ok, true);
 
@@ -447,8 +487,11 @@ describe('Action tools, business rules, and reset', () => {
       student_id: 'ST014',
       status: 'upcoming',
     });
-    const updated = listAfter.json.data.sessions.find((s) => s.session_id === 'S005');
-    assert.equal(updated.start, '2026-12-28T17:30:00+05:30');
+    assert.deepEqual(
+      listAfter.json.data.sessions.map((s) => s.session_id),
+      ['S005', 'S067']
+    );
+    assert.equal(listAfter.json.data.sessions[0].start, '2026-12-25T17:30:00+05:30');
 
     await callTool('escalate_to_coach', 'P009', 'parent', {
       student_id: 'ST009',

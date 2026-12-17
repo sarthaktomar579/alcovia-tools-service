@@ -4,7 +4,7 @@
   "description": "Tool execution HTTP service for the Alcovia AI assistant",
   "main": "src/server.js",
   "scripts": {
-    "start": "node src/server.js",
+    "start": "node init && node src/server.js",
     "test": "node --test test/*.test.js"
   },
   "dependencies": {

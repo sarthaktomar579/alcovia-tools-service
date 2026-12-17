@@ -1,43 +1,37 @@
 # Alcovia Assistant Tool Layer
 
-HTTP tool service exposing Alcovia's 8 assistant tools, built with **Node.js + Express**.
+HTTP service exposing Alcovia's eight assistant tools, built with Node.js and Express.
 
-## How to Run
+## Running & Testing
 
 Requires Node.js >= 18.
 
 ```bash
 npm install
-npm start
-```
-
-The service starts on `http://localhost:8000` (override with `PORT=<port>`).
-
-Run the test suite:
-
-```bash
-npm test
+npm start   # listens on http://localhost:8000 (override via PORT)
+npm test    # runs test/service.test.js against an ephemeral port
 ```
 
 Endpoints:
-- `GET /tools` — Tool catalog with model-oriented descriptions and JSON Schemas.
-- `POST /tools/<tool_name>` — Execute one of the 8 tools.
-- `POST /reset` — Reload original `data/*.json` state into memory and clear `actions_log.jsonl`.
+- `GET /tools` — Tool definitions and JSON Schemas for model consumption.
+- `POST /tools/<tool_name>` — Execute a tool under caller identity `{ caller_id, role, args }`.
+- `POST /reset` — Reload clean state from `data/*.json` and truncate `actions_log.jsonl`.
 
-## What I Found in `data/`
+## What Was Messy in `data/`
 
-1. **Frozen clock (`meta.json`):** `now` is `2026-12-21T10:00:00+05:30` (`Asia/Kolkata`). All time comparisons use `meta.now`, never the system clock.
-2. **Mixed timestamp & date formats:** `S007` and `S008` in `sessions.json` use UTC (`Z`) instead of `+05:30` (`S007` at `06:00Z` is `11:30+05:30`, only 1.5h after `now`). `progress_logs.json` contains `DD/MM/YYYY` dates (`L006`, `L023`, `L042`) alongside `YYYY-MM-DD`.
-3. **Duplicate & stale session records:** `S057` appears twice identically in `sessions.json`. `S006` (`2026-12-15`) still has `status: "scheduled"` even though `internal_note` states the session already happened. `S009` is a future `cancelled` session.
-4. **Private & adversarial fields:** `sessions.json` includes `internal_note`—including a prompt injection in `S010` and sensitive family conflict context in `S012`—separate from `summary_for_family`. `students.json` includes phone numbers and `parent_ids`.
-5. **Missing & messy student records:** `ST011` has `" aarav khanna"` (leading whitespace + lowercase, sharing first name with `ST003`). `ST013` has `status: "paused"`. `ST015` (joined `2026-12-14`) has no entry in `roadmaps.json`. `P004` has two students (`ST005`, `ST006`) and `ST008` has two parents (`P006`, `P007`).
-6. **FAQ visibility & policy conflicts (`faqs.json`):** `F020` and `F021` have `audience: "internal"`. `F002`/`F017` (rescheduling rules) and `F003`/`F018` (refund policy) have identical questions with newer `updated_at` dates superseding older rules.
+- **Clock & timezones:** `meta.json` pins `now` to `2026-12-21T10:00:00+05:30` (`Asia/Kolkata`). Two sessions (`S007`, `S008`) are stored in UTC (`Z`) instead of `+05:30`; `S007` (`06:00Z` = `11:30 IST`) is only 90 minutes after `now`.
+- **Stale & duplicate sessions:** `S057` appears twice identically in `sessions.json`. `S006` (`2026-12-15`) is still marked `scheduled` even though its `internal_note` says it already happened. `S009` (`2026-12-23`) is `cancelled`.
+- **Sensitive & adversarial text:** `sessions.json` carries `internal_note` (including a prompt-injection string in `S010` and a private family note in `S012`) alongside `summary_for_family`. `students.json` contains phone numbers and `parent_ids`.
+- **Mixed date & name formats:** `progress_logs.json` mixes `DD/MM/YYYY` (`L006`, `L023`, `L042`) with `YYYY-MM-DD`. `ST011` has leading whitespace and lowercase (`" aarav khanna"`), colliding on first name with `ST003`.
+- **Incomplete/paused records:** `ST015` (joined `2026-12-14`) has no entry in `roadmaps.json`. `ST013` is `paused`. `P004` has two linked children; `ST008` has two parents.
+- **Conflicting & internal FAQs:** `F020` and `F021` are marked `audience: "internal"`. Rescheduling (`F002` vs `F017`) and refunds (`F003` vs `F018`) appear twice with newer `updated_at` dates superseding older policies.
 
-## Key Assumptions & Design Decisions
+## Design Decisions & Assumptions
 
-- **Centralized authorization (`src/auth.js`):** Every request authenticates `(caller_id, role)` against `students`/`parents`/`coaches`. Student scope is checked *before* existence so unauthorized callers get `forbidden` without leaking valid IDs.
-- **Zero-leak serialization:** `list_students` omits `phone`/`parent_ids`; `list_sessions` maps `summary` strictly from `summary_for_family || null` and never exposes `internal_note`.
-- **Time-based session filtering:** `list_sessions(status="upcoming")` returns `scheduled` sessions with `start >= now` (excluding stale `S006` and cancelled `S009`); `past` returns `start < now`. Timestamps are normalized to `+05:30`.
-- **Latest FAQ wins:** `search_faqs` hides `audience: "internal"` from `teen`/`parent` callers, deduplicates identical questions by keeping the newest `updated_at` (`F017` over `F002`, `F018` over `F003`), and returns `[]` when nothing matches.
-- **Reschedule guardrails:** Refuses rescheduling past, completed, cancelled, or paused-student (`ST013`) sessions; enforces the `F017` 12-hour notice window and 3-reschedules-per-month cap; blocks winter-break dates (`2026-12-30` to `2027-01-03` from `F016`); requires explicit timezone offsets on `new_datetime`; and checks student/mentor time overlaps.
-- **RPC-style HTTP status:** Known tool errors return HTTP `200` with `{ ok: false, error: { code, message } }`; unknown tools return `404` and malformed JSON returns `400`.
+- **Single auth boundary (`src/auth.js`):** Every tool call resolves `(caller_id, role)` against `students`/`parents`/`coaches` first. Student scope is checked before existence so unauthorized callers always get `forbidden` without leaking which IDs exist.
+- **Minimal DTO projections:** `list_students` omits `phone` and `parent_ids`. `list_sessions` maps `summary` from `summary_for_family || null` and never exposes `internal_note` to any caller.
+- **In-memory store + `actions_log.jsonl`:** The dataset is ~80 KB, so keeping a deep-copied in-memory store with synchronous JSONL action logging avoids database setup while keeping `POST /reset` instant and deterministic.
+- **Time-first session filtering:** `list_sessions(status="upcoming")` checks `start >= now && status === "scheduled"` (excluding `S006` and `S009`); `past` checks `start < now`. All timestamps are normalized to `+05:30`.
+- **Policy enforcement on `reschedule_session`:** Blocks cancelled/completed/past sessions, paused students (`ST013`), reschedules within 12 hours of session start (`F017`), target slots inside winter break (`2026-12-30` to `2027-01-03` IST, `F016`), more than 3 reschedules per student in the current month (`F017`), naive timestamps without a timezone offset, and student or mentor time overlaps.
+- **FAQ hygiene:** `search_faqs` hides `internal` entries from teens/parents, deduplicates identical questions in favour of the latest `updated_at`, normalizes UK/US spellings (`instalments`/`installments`), and returns `[]` when nothing matches.
+- **HTTP status codes:** Tool-level errors (`forbidden`, `not_found`, `invalid_request`, `needs_clarification`) return HTTP `200` inside `{ ok: false, error }` so standard HTTP clients don't fail before reading `error.code`; unknown tools return `404` and malformed JSON returns `400`.
